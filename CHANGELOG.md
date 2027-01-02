@@ -30,6 +30,7 @@ Please ADD ALL Changes to the UNRELEASED SECTION and not a specific release
 - `migrate-logs`: run `sqlcmd` via `docker exec`, as it is inside the container, not on the host
 - `migrate-logs`: pass `-C` to sqlcmd so ODBC Driver 18 accepts the self-signed certificate
 - firewall/sync and the update timer share ./update's lock, so their git pulls never race (#74)
+- Timer ./update sets up the host for any commit it has not applied, not only its own pull (#76)
 
 ### Changed
 - SQL ingress allows the new dispatcher VM (192.168.38.10) (#68)

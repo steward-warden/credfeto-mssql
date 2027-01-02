@@ -10,10 +10,11 @@
 # timer never overlap: both hold /run/mssql-update.lock, which firewall/sync
 # also holds while it pulls.
 #
-# A run from the timer with nothing new pulls, finds nothing to do and exits 0.
-# A manual run, or any run that pulled new commits, also sets the data
-# directory permissions and runs firewall/configure. Any failure exits
-# non-zero, so a failed scheduled run shows in `systemctl --failed`.
+# A manual run, or any run where the checkout is at a commit this script has
+# not applied yet, also sets the data directory permissions and runs
+# firewall/configure. A run from the timer with nothing new only pulls the
+# images and recreates what changed. Any failure exits non-zero, so a failed
+# scheduled run shows in `systemctl --failed`.
 
 set -eu
 
@@ -236,6 +237,9 @@ CONTAINER="mssql"
 STATE_DIR="/var/lib/credfeto-mssql"
 DEFERRED_SINCE_FILE="${STATE_DIR}/update-deferred-since"
 MAX_DEFER_SECONDS=86400
+# The commit the last successful run applied. Keep the directory in sync with
+# firewall/configure.
+APPLIED_HEAD_FILE="${STATE_DIR}/update-applied-head"
 # Busy: a user session other than this one running a request or holding an
 # open transaction. sqlcmd cannot set an application name, so @@SPID is what
 # leaves the check's own session out; the stack has no healthcheck to exclude.
@@ -288,7 +292,7 @@ if [ "${MSSQL_UPDATE_PULLED:-}" != "1" ]; then
 
     if [ "${before}" != "${after}" ]; then
         info "Repo updated from ${before} to ${after}; re-running the new ./update"
-        exec env MSSQL_UPDATE_PULLED=1 MSSQL_UPDATE_CHANGED=1 "${SELF}" "$@"
+        exec env MSSQL_UPDATE_PULLED=1 "${SELF}" "$@"
     fi
 fi
 
@@ -301,8 +305,13 @@ update_minute >/dev/null || exit 1
 
 success ".env validated"
 
+# --- firewall/sync pulls this checkout too, so "new commits" means a HEAD this
+# script has not applied yet, not just what this run's pull brought.
+head="$(repo_git rev-parse HEAD)" || die "Failed to read the current commit"
+applied="$(cat "${APPLIED_HEAD_FILE}" 2>/dev/null || true)"
+
 host_setup=0
-if [ "${MSSQL_UPDATE_CHANGED:-}" = "1" ] || [ "${MSSQL_UPDATE_TRIGGER:-manual}" != "timer" ]; then
+if [ "${head}" != "${applied}" ] || [ "${MSSQL_UPDATE_TRIGGER:-manual}" != "timer" ]; then
     host_setup=1
 fi
 
@@ -372,9 +381,17 @@ fi
 
 ensure_update_timer
 
+# A failed busy check exits non-zero, so it shows in systemctl --failed.
+if [ "${recreate}" = "0" ] && [ "${BUSY_CHECK_FAILED}" != "0" ]; then
+    die "could not check whether SQL Server is busy; the new image is deferred"
+fi
+
+# Recorded only at the end of a successful run, so a failed run sets up the
+# host again next time.
+as_root install -d -m 755 "$(dirname "${APPLIED_HEAD_FILE}")" || die "Failed to create $(dirname "${APPLIED_HEAD_FILE}")"
+printf '%s\n' "${head}" | as_root tee "${APPLIED_HEAD_FILE}" >/dev/null || die "Failed to record the applied commit"
+
 if [ "${recreate}" = "0" ]; then
-    # A failed busy check exits non-zero, so it shows in systemctl --failed.
-    [ "${BUSY_CHECK_FAILED}" = "0" ] || die "could not check whether SQL Server is busy; the new image is deferred"
     success "SQL Server is busy; the new image is deferred to the next update"
     exit 0
 fi
